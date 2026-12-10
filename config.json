@@ -1,0 +1,5 @@
+{
+    "id": "kiln",
+    "name": "Kiln",
+    "entrypoint": "kiln.py"
+}
