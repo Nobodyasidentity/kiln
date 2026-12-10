@@ -3,6 +3,7 @@
 if "%1"=="init" (
     uv init
     uv venv
+    uv pip install pyinstaller
 )
 
 if exist ".venv\Scripts\activate.bat" (
@@ -17,5 +18,5 @@ if not exist ".venv\kiln.py" (
 if "%1"=="" (
     cmd /k
 ) else (
-    uv run python .venv\kiln.py "%~dp0" %*
+    uv run python .venv\kiln.py "%~dp0." %*
 )
