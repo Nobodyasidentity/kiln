@@ -106,16 +106,18 @@ if __name__ == "__main__":
         with open('config.json', 'r', encoding='utf-8') as f:
             config = json.load(f)
 
-        project_name = config.get('name', 'KilnProject')
+        project_id = config.get('id', 'kilnproject')
 
         try:
             sp.run([
                 "pyinstaller",
                 "-D",
+                "-y",
+                "-w" if config.get('windowed', False) else "-c",
                 "--clean",
                 "--specpath", "build",
-                "--name", project_name,
-                "--contents-directory", config.get('id', 'kilnproject') + "_data",
+                "--name", project_id,
+                "--contents-directory", project_id + "_data",
                 "--icon", config.get('icon', 'NONE'),
                 config.get('entrypoint', 'main.py')
             ], check=True)
