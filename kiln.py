@@ -86,27 +86,32 @@ if __name__ == "__main__":
     args = ArgumentList(*sys.argv[2:], subcommands=['build'])
 
     if args.has('--help') or args.has('-h'):
-        print("Usage: kiln [options] [subcommand] [arguments]")
-        print("\nOptions:")
-        print("  -h, --help     Show this help message and exit")
-        print("  --version      Show version information and exit")
-        print("\nSubcommands:")
-        print("  build          Build the project")
+        print("""Usage: kiln [options] [subcommand] [arguments]
+
+Options:
+  -h, --help     Show this help message and exit
+  --version      Show version information and exit
+  -S, --silent   Stay silent
+
+Subcommands:
+  build          Build the project""")
         sys.exit(0)
         
-    if args.has('--version'):
+    if args.has('--version') or args.has('-v'):
         print(f"Kiln version {PROPERTIES['version']}")
         sys.exit(0)
         
     if args.subcommand == 'build':
+        dont_echo = args.has('-S') or args.has('--silent')
         if args.positionals:
             os.chdir(args.positionals[0])
 
-        print("Building the project...")
+        print(f"Building the project...{' (silent)'if dont_echo else''}")
         with open('config.json', 'r', encoding='utf-8') as f:
             config = json.load(f)
 
-        project_id = config.get('id', 'kilnproject')
+        project_id = config.get('id')
+        if project_id is None:raise ValueError('missing "id" in config.json')
 
         try:
             sp.run([
@@ -114,17 +119,20 @@ if __name__ == "__main__":
                 "-D",
                 "-y",
                 "-w" if config.get('windowed', False) else "-c",
+                "--log-level", "ERROR" if dont_echo else "INFO",
                 "--clean",
                 "--specpath", "build",
                 "--name", project_id,
                 "--contents-directory", project_id + "_data",
                 "--icon", config.get('icon', 'NONE'),
-                config.get('entrypoint', 'main.py')
+                config.get('entrypoint', 'src/main.py')
             ], check=True)
         finally:
             if os.path.exists("build"):
                 shutil.rmtree("build")
-                print("Cleaned up temporary build files and .spec.")
+                if not dont_echo:print("Cleaned up temporary build files and .spec.")
+
+    if args.subcommand == 'init':sys.exit(0)
 else:
     print("Please don't import this module")
     sys.exit(0)

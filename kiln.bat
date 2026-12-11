@@ -1,12 +1,20 @@
 @echo off
 
 if "%1"=="init" (
-    uv init
     uv venv
     uv pip install pyinstaller
+    (
+        echo:{
+        echo:  "id": "kilnproject",
+        echo:  "entrypoint": "src/main.py"
+        echo:}
+    )  > config.json
+    if not exist "src\" mkdir src\
+    echo #!/usr/bin/env python > src\main.py
 )
 
 if exist ".venv\Scripts\activate.bat" (
+    echo Activating virtual enviornment
     call .venv\Scripts\activate.bat
 )
 
