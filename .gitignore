@@ -1,7 +1,5 @@
-__pycache__/
-*.py[oc]
+.kiln/venv/
+.kiln/work/
 build/
-dist/
-wheels/
-*.egg-info
-.venv
+__pycache__/
+*.py[cod]

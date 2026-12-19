@@ -1,32 +1,19 @@
 @echo off
+setlocal
+set "KILN_PY=%~dp0.kiln\kiln.py"
 
-if "%1"=="init" (
-    uv venv
-    uv pip install pyinstaller
-    (
-        echo:{
-        echo:  "id": "kilnproject",
-        echo:  "entrypoints": {
-        echo:    "main": "src/main.py"
-        echo:  }
-        echo:}
-    )  > config.json
-    if not exist "src\" mkdir src\
-    echo #!/usr/bin/env python > src\main.py
-)
+where py >nul 2>nul
+if not errorlevel 1 goto use_py
+where python >nul 2>nul
+if not errorlevel 1 goto use_python
 
-if exist ".venv\Scripts\activate.bat" (
-    echo Activating virtual enviornment
-    call .venv\Scripts\activate.bat
-)
+echo kiln: Python 3 was not found. Install it from https://www.python.org/downloads/ 1>&2
+exit /b 1
 
-if not exist ".venv\kiln.py" (
-    echo Downloading kiln.py...
-    curl -fsSL "https://raw.githubusercontent.com/Nobodyasidentity/kiln/refs/heads/main/kiln.py" -o ".venv\kiln.py"
-)
+:use_py
+py -3 "%KILN_PY%" %*
+exit /b %ERRORLEVEL%
 
-if "%1"=="" (
-    cmd /k
-) else (
-    uv run python .venv\kiln.py "%~dp0." %*
-)
+:use_python
+python "%KILN_PY%" %*
+exit /b %ERRORLEVEL%
