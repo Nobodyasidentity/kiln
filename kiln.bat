@@ -6,7 +6,9 @@ if "%1"=="init" (
     (
         echo:{
         echo:  "id": "kilnproject",
-        echo:  "entrypoint": "src/main.py"
+        echo:  "entrypoints": {
+        echo:    "main": "src/main.py"
+        echo:  }
         echo:}
     )  > config.json
     if not exist "src\" mkdir src\
