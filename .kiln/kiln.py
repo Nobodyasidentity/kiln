@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+"""Kiln - a small build tool for Python apps. Run `python kiln.py init my-app` to start."""
 from __future__ import annotations
 
 import argparse
@@ -13,7 +14,7 @@ import sys
 import time
 import venv
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 if sys.version_info < (3, 8):
     sys.exit("kiln: Python 3.8 or newer is required")
@@ -23,20 +24,22 @@ PYINSTALLER_REQ = "pyinstaller>=6.0"  # >=6 is needed for --contents-directory
 
 IS_WIN = os.name == "nt"
 HERE = Path(__file__).resolve().parent
-ROOT = HERE.parent
+ROOT = HERE.parent if HERE.name == ".kiln" else HERE
+KILN_DIR = ROOT / ".kiln"
 SRC = ROOT / "src"
 BUILD = ROOT / "build"
 CONFIG = ROOT / "config.json"
-VENV_DIR = HERE / "venv"
-WORK_DIR = HERE / "work"
+VENV_DIR = KILN_DIR / "venv"
+WORK_DIR = KILN_DIR / "work"
 STATE_FILE = VENV_DIR / "kiln-state.json"
 VENV_PY = VENV_DIR / ("Scripts/python.exe" if IS_WIN else "bin/python")
 
 KNOWN_KEYS = {
     "name", "id", "version", "python", "entrypoints", "icon", "gui", "dependencies", "dev_dependencies",
-    "data", "binaries", "hidden_imports", "hooks", "tasks", "pyinstaller_args",
+    "data", "binaries", "hidden_imports", "hooks", "tasks", "build", "build_args",
 }
-BUILTINS = ("init", "build", "run", "test", "tasks", "size", "add", "remove", "sync", "clean", "info")
+BUILTINS = ("init", "build", "run", "test", "tasks", "size", "publish", "add", "remove", "sync", "clean", "info")
+BACKENDS = ("pyinstaller", "nuitka", "zipapp", "wheel")
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 HOOK_NAMES = ("pre_build", "post_build")
 SILENT = False
@@ -104,7 +107,7 @@ def load_raw() -> Dict[str, Any]:
     if not CONFIG.exists():
         raise KilnError(
             f"no config.json found in {ROOT}\n"
-            "  Create a project with:  python kiln.py init <folder>"
+            "  Create a project here with:  kiln init"
         )
     try:
         raw = json.loads(CONFIG.read_text(encoding="utf-8"))
@@ -180,12 +183,18 @@ def normalize(raw: Dict[str, Any]) -> Dict[str, Any]:
     if not isinstance(version, str) or not version.strip():
         raise KilnError('config.json: "version" must be a string such as "1.0.0"')
 
+    build = raw.get("build", "pyinstaller")
+    if build not in BACKENDS:
+        raise KilnError(f'config.json: "build" must be one of: {", ".join(BACKENDS)}')
+
     eps = raw.get("entrypoints")
+    if eps is None and build == "wheel":
+        eps = {}
     if not isinstance(eps, dict) or not all(
         isinstance(k, str) and isinstance(v, str) and v.strip() for k, v in eps.items()
     ):
         raise KilnError('config.json: "entrypoints" must map names to script paths relative to the project folder, e.g. {"main": "src/main.py"}')
-    if "main" not in eps:
+    if build != "wheel" and "main" not in eps:
         raise KilnError('config.json: "entrypoints" needs a "main" entry')
     eps = {k: v.strip() for k, v in eps.items()}
 
@@ -197,8 +206,8 @@ def normalize(raw: Dict[str, Any]) -> Dict[str, Any]:
     hooks = {k: v.strip() for k, v in hooks_raw.items() if v.strip()}
 
     python = raw.get("python")
-    if python is not None and not (isinstance(python, str) and re.fullmatch(r"\d+\.\d+(\.\d+)?", python.strip())):
-        raise KilnError('config.json: "python" must be a version such as "3.12" or "3.12.4"')
+    if python is not None and not (isinstance(python, str) and re.fullmatch(r"(pypy)?\d+\.\d+(\.\d+)?", python.strip())):
+        raise KilnError('config.json: "python" must be a version such as "3.12", "3.12.4" or "pypy3.10"')
 
     icon = raw.get("icon") or None
     if icon is not None and not isinstance(icon, str):
@@ -213,6 +222,7 @@ def normalize(raw: Dict[str, Any]) -> Dict[str, Any]:
         "id": app_id,
         "version": version.strip(),
         "python": python.strip() if python else None,
+        "build": build,
         "entrypoints": eps,
         "hooks": hooks,
         "icon": icon,
@@ -223,7 +233,7 @@ def normalize(raw: Dict[str, Any]) -> Dict[str, Any]:
         "data": _include_list(raw, "data"),
         "binaries": _include_list(raw, "binaries"),
         "hidden_imports": _string_list(raw, "hidden_imports"),
-        "pyinstaller_args": _string_list(raw, "pyinstaller_args"),
+        "build_args": _string_list(raw, "build_args"),
     }
 
 
@@ -235,9 +245,8 @@ def write_raw(raw: Dict[str, Any]) -> None:
     write_text(CONFIG, json.dumps(raw, indent=2, ensure_ascii=False) + "\n", only_new=False)
 
 
-def expand_includes(entries: List[Any], key: str, flag: str) -> List[Any]:
-    flags: List[Any] = []
-    seen = set()
+def include_pairs(entries: List[Any], key: str) -> List[Tuple[Path, str]]:
+    pairs: List[Tuple[Path, str]] = []
     root = ROOT.resolve()
     for entry in entries:
         raw_src = entry if isinstance(entry, str) else entry["src"]
@@ -263,20 +272,27 @@ def expand_includes(entries: List[Any], key: str, flag: str) -> List[Any]:
                 dest = relative.as_posix()
             else:
                 dest = relative.parent.as_posix()
-            if (str(match), dest) not in seen:
-                seen.add((str(match), dest))
-                flags += [flag, f"{match}{os.pathsep}{dest}"]
+            if (match, dest) not in pairs:
+                pairs.append((match, dest))
+    return pairs
+
+
+def expand_includes(entries: List[Any], key: str, flag: str) -> List[Any]:
+    flags: List[Any] = []
+    for src, dest in include_pairs(entries, key):
+        flags += [flag, f"{src}{os.pathsep}{dest}"]
     return flags
 
 
-def check_project(cfg: Dict[str, Any], for_build: bool, entry_name: str = "main") -> None:
+def check_project(cfg: Dict[str, Any], for_build: bool, entry_name: Optional[str] = "main") -> None:
     if not SRC.is_dir():
         raise KilnError(f"missing source folder: {rel(SRC)}/")
-    if entry_name not in cfg["entrypoints"]:
-        raise KilnError(f'unknown entrypoint "{entry_name}". Defined: {", ".join(cfg["entrypoints"])}')
-    entry = ROOT / cfg["entrypoints"][entry_name]
-    if not entry.is_file():
-        raise KilnError(f'entrypoint "{entry_name}" not found: {rel(entry)}')
+    if entry_name is not None:
+        if entry_name not in cfg["entrypoints"]:
+            raise KilnError(f'unknown entrypoint "{entry_name}". Defined: {", ".join(cfg["entrypoints"])}')
+        entry = ROOT / cfg["entrypoints"][entry_name]
+        if not entry.is_file():
+            raise KilnError(f'entrypoint "{entry_name}" not found: {rel(entry)}')
     if not for_build:
         return
     if cfg["icon"] and not (ROOT / cfg["icon"]).is_file():
@@ -298,6 +314,13 @@ def req_name(spec: str) -> str:
 
 
 def tool_requirements(cfg: Dict[str, Any]) -> List[str]:
+    build = cfg["build"]
+    if build == "nuitka":
+        return ["nuitka"] + (["patchelf"] if sys.platform.startswith("linux") else [])
+    if build == "wheel":
+        return ["build"]
+    if build == "zipapp":
+        return []
     reqs = [PYINSTALLER_REQ]
     icon = cfg["icon"]
     if icon and Path(icon).suffix.lower() not in (".ico", ".icns"):
@@ -305,7 +328,7 @@ def tool_requirements(cfg: Dict[str, Any]) -> List[str]:
     return reqs
 
 
-LOCAL_UV = HERE / "uv" / ("uv.exe" if IS_WIN else "uv")
+LOCAL_UV = KILN_DIR / "uv" / ("uv.exe" if IS_WIN else "uv")
 UV = shutil.which("uv") or (str(LOCAL_UV) if LOCAL_UV.exists() else None)
 
 
@@ -369,10 +392,11 @@ def venv_healthy() -> bool:
     return True
 
 
-def pip_install(reqs: List[str]) -> int:
+def pip_install(reqs: List[str], target: Optional[Path] = None) -> int:
+    extra = ["--target", target] if target else []
     if UV:
-        return run([UV, "pip", "install", "--quiet", "--python", VENV_PY, *reqs])
-    return run([VENV_PY, "-m", "pip", "install", "--disable-pip-version-check", "--quiet", *reqs])
+        return run([UV, "pip", "install", "--quiet", "--python", VENV_PY, *extra, *reqs])
+    return run([VENV_PY, "-m", "pip", "install", "--disable-pip-version-check", "--quiet", *extra, *reqs])
 
 
 def read_state() -> Optional[Dict[str, Any]]:
@@ -419,9 +443,11 @@ def sync(cfg: Dict[str, Any], force: bool = False) -> None:
     if rebuild:
         create_venv(python)
 
-    say("Installing dependencies" if deps or dev else "Installing build tools")
-    if pip_install([*tools, *deps, *dev]) != 0:
-        raise KilnError("pip could not install the requested packages (see the output above)")
+    wanted = [*tools, *deps, *dev]
+    if wanted:
+        say("Installing dependencies" if deps or dev else "Installing build tools")
+        if pip_install(wanted) != 0:
+            raise KilnError("pip could not install the requested packages (see the output above)")
     STATE_FILE.write_text(json.dumps(want), encoding="utf-8")
 
 
@@ -472,21 +498,27 @@ def run_hook(cfg: Dict[str, Any], hook: str, app_id: str, out_dir: Path) -> None
         raise KilnError(f"{hook} hook failed (exit code {code})")
 
 
-def cmd_build(args) -> None:
-    started = time.perf_counter()
-    cfg = load_config()
-    entry_name = args.entrypoint
-    check_project(cfg, for_build=True, entry_name=entry_name)
-    sync(cfg)
+def run_tool(cmd: List[Any], tool: str, env: Optional[Dict[str, str]] = None) -> None:
+    command = [str(c) for c in cmd]
+    if SILENT:
+        try:
+            result = subprocess.run(command, cwd=str(ROOT), env=env, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, universal_newlines=True, errors="replace")
+        except OSError as exc:
+            raise KilnError(f"could not start {tool}: {exc}")
+        if result.returncode != 0:
+            print(result.stdout, file=sys.stderr)
+            raise KilnError(f"{tool} failed")
+        return
+    try:
+        code = subprocess.call(command, cwd=str(ROOT), env=env)
+    except OSError as exc:
+        raise KilnError(f"could not start {tool}: {exc}")
+    if code != 0:
+        raise KilnError(f"{tool} failed (see the output above)")
 
-    app_id = cfg["id"] if entry_name == "main" else f'{cfg["id"]}_{entry_name}'
-    out_dir = BUILD / app_id
-    if not args.no_hooks:
-        run_hook(cfg, "pre_build", app_id, out_dir)
-    rmtree(out_dir)
-    rmtree(WORK_DIR)
-    WORK_DIR.mkdir(parents=True)
 
+def build_pyinstaller(cfg: Dict[str, Any], entry_name: str, app_id: str, out_dir: Path) -> Optional[str]:
     cmd: List[Any] = [
         VENV_PY, "-m", "PyInstaller",
         "--noconfirm", "--clean", "--log-level", "ERROR" if SILENT else "WARN",
@@ -511,38 +543,186 @@ def cmd_build(args) -> None:
     cmd += expand_includes(cfg["binaries"], "binaries", "--add-binary")
     for module in cfg["hidden_imports"]:
         cmd += ["--hidden-import", module]
-    cmd += cfg["pyinstaller_args"]
+    cmd += cfg["build_args"]
     cmd.append(ROOT / cfg["entrypoints"][entry_name])
+    run_tool(cmd, "PyInstaller")
+    exe = out_dir / (app_id + (".exe" if IS_WIN else ""))
+    return rel(exe) if exe.exists() else None
 
-    say(f'Building {cfg["name"]} {cfg["version"]} with PyInstaller')
+
+def build_nuitka(cfg: Dict[str, Any], entry_name: str, app_id: str, out_dir: Path) -> Optional[str]:
+    entry = ROOT / cfg["entrypoints"][entry_name]
+    cmd: List[Any] = [VENV_PY, "-m", "nuitka", "--standalone", "--remove-output",
+                      f"--output-dir={WORK_DIR}", f"--include-data-files={CONFIG}=config.json"]
     if SILENT:
-        try:
-            result = subprocess.run([str(c) for c in cmd], cwd=str(ROOT), stdout=subprocess.PIPE,
-                                    stderr=subprocess.STDOUT, universal_newlines=True, errors="replace")
-        except OSError as exc:
-            raise KilnError(f"could not start PyInstaller: {exc}")
-        if result.returncode != 0:
-            print(result.stdout, file=sys.stderr)
-            raise KilnError("PyInstaller failed")
-    elif run(cmd, cwd=ROOT) != 0:
-        raise KilnError("PyInstaller failed (see the output above)")
+        cmd.append("--quiet")
+    if SILENT or not sys.stdin.isatty():
+        cmd.append("--assume-yes-for-downloads")
+    if IS_WIN:
+        numeric = ".".join(str(n) for n in version_tuple(cfg["version"]))
+        cmd += [f"--product-name={cfg['name']}", f"--product-version={numeric}",
+                f"--file-version={numeric}", f"--file-description={cfg['name']}"]
+        if cfg["gui"]:
+            cmd.append("--windows-console-mode=disable")
+        if cfg["icon"] and Path(cfg["icon"]).suffix.lower() == ".ico":
+            cmd.append(f"--windows-icon-from-ico={ROOT / cfg['icon']}")
+    for src, dest in include_pairs(cfg["data"], "data") + include_pairs(cfg["binaries"], "binaries"):
+        if src.is_dir():
+            cmd.append(f"--include-data-dir={src}={dest}")
+        else:
+            cmd.append(f"--include-data-files={src}={dest}/{src.name}" if dest != "." else f"--include-data-files={src}={src.name}")
+    for module in cfg["hidden_imports"]:
+        cmd.append(f"--include-module={module}")
+    cmd += cfg["build_args"]
+    cmd.append(entry)
+
+    run_tool(cmd, "Nuitka", env=venv_env())
+    dist = WORK_DIR / f"{entry.stem}.dist"
+    if not dist.is_dir():
+        raise KilnError(f"Nuitka finished but {rel(dist)}/ was not created")
+    out_dir.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(dist), str(out_dir))
+    for produced in (f"{entry.stem}.bin", f"{entry.stem}.exe"):
+        if (out_dir / produced).exists():
+            final = out_dir / (app_id + (".exe" if IS_WIN else ""))
+            (out_dir / produced).rename(final)
+            return rel(final)
+    return None
+
+
+def build_zipapp(cfg: Dict[str, Any], entry_name: str, app_id: str, out_dir: Path) -> Optional[str]:
+    import zipapp
+
+    stage = WORK_DIR / "zipapp"
+    stage.mkdir(parents=True)
+    if cfg["dependencies"] and pip_install(cfg["dependencies"], target=stage) != 0:
+        raise KilnError("could not install the dependencies into the archive (see the output above)")
+    for path in SRC.rglob("*"):
+        if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc":
+            target = stage / path.relative_to(SRC)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, target)
+    shutil.copy2(ROOT / cfg["entrypoints"][entry_name], stage / "__main__.py")
+    if any(stage.rglob("*.so")) or any(stage.rglob("*.pyd")):
+        print("kiln: warning: a dependency has compiled modules, which cannot be loaded from inside a .pyz", file=sys.stderr)
+
+    out_dir.mkdir(parents=True)
+    archive = out_dir / f"{app_id}.pyz"
+    zipapp.create_archive(stage, archive, interpreter="/usr/bin/env python3", compressed=True)
+    shutil.copy2(CONFIG, out_dir / "config.json")
+    for src, dest in include_pairs(cfg["data"], "data"):
+        place = out_dir / dest
+        if src.is_dir():
+            shutil.copytree(src, place, dirs_exist_ok=True)
+        else:
+            place.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, place / src.name)
+    return f"python {rel(archive)}"
+
+
+def build_wheel(cfg: Dict[str, Any], entry_name: Optional[str], app_id: str, out_dir: Path) -> Optional[str]:
+    packages = [p for p in SRC.iterdir() if p.is_dir() and (p / "__init__.py").is_file()]
+    modules = [p.stem for p in SRC.glob("*.py")]
+    if not packages and not modules:
+        raise KilnError(f'a wheel needs a package in src/, for example src/{app_id.replace("-", "_")}/__init__.py')
+
+    stage = WORK_DIR / "wheel"
+    shutil.copytree(SRC, stage / "src", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    lines = [
+        "[build-system]",
+        'requires = ["setuptools>=68"]',
+        'build-backend = "setuptools.build_meta"',
+        "",
+        "[project]",
+        f"name = {json.dumps(app_id)}",
+        f"version = {json.dumps(cfg['version'])}",
+        f"description = {json.dumps(cfg['name'])}",
+        f"dependencies = {json.dumps(cfg['dependencies'])}",
+    ]
+    if cfg["python"] and not cfg["python"].startswith("pypy"):
+        lines.append(f"requires-python = {json.dumps('>=' + cfg['python'])}")
+    if (ROOT / "README.md").is_file():
+        shutil.copy2(ROOT / "README.md", stage / "README.md")
+        lines.append('readme = "README.md"')
+    lines += ["", "[tool.setuptools]", f"py-modules = {json.dumps(modules)}",
+              "", "[tool.setuptools.packages.find]", 'where = ["src"]']
+    (stage / "pyproject.toml").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    out_dir.mkdir(parents=True)
+    run_tool([VENV_PY, "-m", "build", "--outdir", out_dir, *cfg["build_args"], stage], "build")
+    return None
+
+
+BACKEND_FUNCS = {"pyinstaller": build_pyinstaller, "nuitka": build_nuitka, "zipapp": build_zipapp, "wheel": build_wheel}
+
+
+def cmd_build(args) -> None:
+    started = time.perf_counter()
+    cfg = load_config()
+    backend = cfg["build"]
+    entry_name = None if backend == "wheel" else args.entrypoint
+    check_project(cfg, for_build=True, entry_name=entry_name)
+    if (cfg["python"] or "").startswith("pypy") and backend in ("pyinstaller", "nuitka"):
+        raise KilnError(f'{backend} cannot build with {cfg["python"]}. Use CPython for builds, or set "build" to "zipapp" or "wheel".')
+    sync(cfg)
+
+    app_id = cfg["id"] if entry_name in (None, "main") else f'{cfg["id"]}_{entry_name}'
+    out_dir = BUILD / app_id
+    if not args.no_hooks:
+        run_hook(cfg, "pre_build", app_id, out_dir)
+    rmtree(out_dir)
+    rmtree(WORK_DIR)
+    WORK_DIR.mkdir(parents=True)
+
+    say(f'Building {cfg["name"]} {cfg["version"]} ({backend})')
+    hint = BACKEND_FUNCS[backend](cfg, entry_name, app_id, out_dir)
     if not out_dir.is_dir():
-        raise KilnError(f"PyInstaller finished but {rel(out_dir)}/ was not created")
+        raise KilnError(f"the build finished but {rel(out_dir)}/ was not created")
 
     if not args.no_hooks:
         run_hook(cfg, "post_build", app_id, out_dir)
 
     if not SILENT:
-        exe = out_dir / (app_id + (".exe" if IS_WIN else ""))
         print()
         print(f"  Output: {rel(out_dir)}/")
-        if exe.exists():
-            print(f"  Run it: {rel(exe)}")
+        if backend == "wheel":
+            print(f"  Files:  {', '.join(sorted(p.name for p in out_dir.iterdir()))}")
+        elif hint:
+            print(f"  Run it: {hint}")
         print(f"\nBUILD SUCCESSFUL in {time.perf_counter() - started:.1f}s")
+
+
+def cmd_publish(args) -> None:
+    cfg = load_config()
+    if cfg["build"] != "wheel":
+        raise KilnError('publish is for libraries: set "build": "wheel" in config.json first')
+    out = BUILD / cfg["id"]
+    files = sorted(p for p in out.iterdir() if p.suffix == ".whl" or p.name.endswith(".tar.gz")) if out.is_dir() else []
+    if not files:
+        raise KilnError(f"nothing to publish in {rel(out)}/. Build it first with: kiln build")
+    sync(cfg)
+    if subprocess.run([str(VENV_PY), "-c", "import twine"], capture_output=True).returncode != 0:
+        say("Installing twine")
+        if pip_install(["twine"]) != 0:
+            raise KilnError("could not install twine (see the output above)")
+    env = venv_env()
+    if run_with_env([VENV_PY, "-m", "twine", "check", *files], env) != 0:
+        raise KilnError("twine rejected the package metadata (see the output above)")
+    target = "TestPyPI" if args.test else "PyPI"
+    if not args.yes:
+        if not sys.stdin.isatty():
+            raise KilnError("refusing to upload without a confirmation. Add --yes to skip the question.")
+        if input(f"Upload {', '.join(p.name for p in files)} to {target}? [y/N] ").strip().lower() not in ("y", "yes"):
+            raise KilnError("cancelled, nothing was uploaded")
+    cmd = [VENV_PY, "-m", "twine", "upload", *(["--repository", "testpypi"] if args.test else []), *files]
+    if run_with_env(cmd, env) != 0:
+        raise KilnError("the upload failed (see the output above)")
 
 
 def cmd_run(extra: List[str]) -> int:
     cfg = load_config()
+    if not cfg["entrypoints"]:
+        raise KilnError('this project has no entrypoints (it is a library). Use `kiln test` or a task instead')
     name = "main"
     if extra and extra[0] in cfg["entrypoints"]:
         name, extra = extra[0], extra[1:]
@@ -720,7 +900,7 @@ def cmd_size(args) -> None:
 
 def cmd_info(_args) -> None:
     cfg = load_config()
-    entry = ROOT / cfg["entrypoints"]["main"]
+    entry = ROOT / cfg["entrypoints"].get("main", "-")
     print(f"Name        {cfg['name']}")
     print(f"ID          {cfg['id']}")
     print(f"Version     {cfg['version']}")
@@ -732,7 +912,8 @@ def cmd_info(_args) -> None:
         print(f"Hooks       {', '.join(f'{k}: {v}' for k, v in cfg['hooks'].items())}")
     print(f"Icon        {cfg['icon'] or '-'}")
     print(f"Window      {'GUI (no console)' if cfg['gui'] else 'console'}")
-    print(f"Output      build/{cfg['id']}/  (support files in {cfg['id']}_data/)")
+    print(f"Build       {cfg['build']}")
+    print(f"Output      build/{cfg['id']}/" + (f"  (support files in {cfg['id']}_data/)" if cfg["build"] == "pyinstaller" else ""))
     print(f"Python      {cfg['python'] or 'whichever runs Kiln'}")
     print(f"Packages    {', '.join(cfg['dependencies']) or '-'}")
     if cfg["dev_dependencies"]:
@@ -788,13 +969,17 @@ import sys
 from pathlib import Path
 
 
-def read_config() -> dict:
-    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
-    return json.loads((base / "config.json").read_text(encoding="utf-8"))
+def app_dir() -> Path:
+    if hasattr(sys, "_MEIPASS"):
+        return Path(sys._MEIPASS)
+    here = Path(__file__).resolve().parent
+    if here.is_file():
+        return here.parent
+    return here if "__compiled__" in globals() else here.parent
 
 
 def main() -> None:
-    config = read_config()
+    config = json.loads((app_dir() / "config.json").read_text(encoding="utf-8"))
     print(f"Hello from {config['name']} v{config['version']}!")
 
 
@@ -812,14 +997,13 @@ def pretty_name(folder: str) -> str:
     return " ".join(w[:1].upper() + w[1:] for w in words if w) or "My App"
 
 
-def cmd_init(args) -> None:
-    target = Path(args.directory or ".").resolve()
+def create_project(target: Path, name_arg: Optional[str], library: bool = False) -> tuple:
     if target.exists() and not target.is_dir():
         raise KilnError(f"{target} exists and is not a folder")
     if (target / "config.json").exists():
         raise KilnError(f"{target} already contains a config.json")
 
-    name = (args.name or pretty_name(target.name)).strip()
+    name = (name_arg or pretty_name(target.name)).strip()
     app_id = derive_id(name)
     if not ID_RE.match(app_id):
         raise KilnError('could not make an app id from that name; pass --name "Something with letters"')
@@ -827,19 +1011,28 @@ def cmd_init(args) -> None:
     def fill(template: str) -> str:
         return template.replace("@NAME@", name).replace("@ID@", app_id)
 
-    config = {
-        "name": name,
-        "id": app_id,
-        "version": "0.1.0",
-        "entrypoints": {"main": "src/main.py"},
-        "icon": "",
-        "gui": False,
-        "dependencies": [],
-        "data": [],
-    }
+    if library:
+        package = app_id.replace("-", "_")
+        if not package.isidentifier():
+            raise KilnError(f'"{app_id}" cannot be used as a Python package name; pick a name that starts with a letter')
+        config = {"name": name, "id": app_id, "version": "0.1.0", "build": "wheel", "dependencies": []}
+    else:
+        config = {
+            "name": name,
+            "id": app_id,
+            "version": "0.1.0",
+            "entrypoints": {"main": "src/main.py"},
+            "icon": "",
+            "gui": False,
+            "dependencies": [],
+            "data": [],
+        }
     target.mkdir(parents=True, exist_ok=True)
     write_text(target / "config.json", json.dumps(config, indent=2) + "\n")
-    write_text(target / "src" / "main.py", fill(MAIN_PY))
+    if library:
+        write_text(target / "src" / package / "__init__.py", f'__version__ = "0.1.0"\n')
+    else:
+        write_text(target / "src" / "main.py", fill(MAIN_PY))
     write_text(target / "kiln.bat", WRAPPER_BAT, crlf=True)
     write_text(target / "kiln", WRAPPER_SH)
     try:
@@ -853,7 +1046,26 @@ def cmd_init(args) -> None:
     if not tool.exists() or tool.resolve() != Path(__file__).resolve():
         tool.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(__file__, tool)
+    return name, app_id
 
+
+def offer_init() -> None:
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return
+    try:
+        print(f"There is no config.json in {ROOT}.")
+        if input("Create a new Kiln project here? [Y/n] ").strip().lower() not in ("", "y", "yes"):
+            raise KilnError("no project here. Run `kiln init` when you want to create one.")
+        default = pretty_name(ROOT.name)
+        name = input(f"App name [{default}]: ").strip() or default
+    except EOFError:
+        return
+    name, app_id = create_project(ROOT, name)
+    print(f'Created "{name}" (id: {app_id}) in {ROOT}\n')
+
+
+def cmd_init(args) -> None:
+    name, app_id = create_project(Path(args.directory or ".").resolve(), args.name, args.library)
     where = f"'{args.directory}'" if args.directory else "the current folder"
     print(f'Created "{name}" (id: {app_id}) in {where}\n')
     print("Next:")
@@ -884,6 +1096,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("init", help="create a new project")
     p.add_argument("directory", nargs="?", help="folder to create (default: current folder)")
     p.add_argument("--name", help="app display name (default: taken from the folder name)")
+    p.add_argument("--library", action="store_true", help="create a library that builds a wheel instead of an app")
     p.set_defaults(func=cmd_init)
 
     p = sub.add_parser("build", help="build the app into build/<id>/")
@@ -914,6 +1127,11 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("info", help="show the resolved project settings").set_defaults(func=cmd_info)
     sub.add_parser("tasks", help="list the tasks defined in config.json").set_defaults(func=cmd_tasks)
 
+    p = sub.add_parser("publish", help="upload the built wheel and sdist to PyPI (build is \"wheel\")")
+    p.add_argument("--test", action="store_true", help="upload to TestPyPI instead")
+    p.add_argument("-y", "--yes", action="store_true", help="skip the confirmation question")
+    p.set_defaults(func=cmd_publish)
+
     p = sub.add_parser("size", help="show what takes up space in the build")
     p.add_argument("-d", "--depth", type=int, default=1, help="folder levels to group by (default: 1)")
     p.add_argument("-n", "--top", type=int, default=15, help="how many rows to show (default: 15)")
@@ -938,6 +1156,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     started = time.perf_counter()
     command = argv[0] if argv else ""
     try:
+        if command in ("", *BUILTINS) and command != "init" and not CONFIG.exists():
+            offer_init()
         if not argv:
             return cmd_shell()
         if command == "run":
